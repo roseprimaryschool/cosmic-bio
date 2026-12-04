@@ -18,16 +18,31 @@ import { confineUploadPath, resolveSafeUploadExt } from './src/utils/uploadUtils
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DATA_DIR = path.join(__dirname, 'data');
+const IS_VERCEL = process.env.VERCEL === '1';
+const DATA_DIR = IS_VERCEL
+  ? path.join('/tmp', 'monolith-bio-data')
+  : path.join(__dirname, 'data');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const PROFILE_PATH = path.join(DATA_DIR, 'profile.json');
 const OWNER_AUTH_PATH = path.join(DATA_DIR, 'owner-auth.json');
 const GUESTBOOK_PATH = path.join(DATA_DIR, 'guestbook.json');
 const PORT = Number(process.env.PORT) || 3000;
 
-const SESSION_SIGNING_KEY = process.env.SESSION_SECRET
-  ? crypto.createHash('sha256').update(process.env.SESSION_SECRET).digest()
-  : crypto.randomBytes(32);
+function resolveSessionSigningKey(): Buffer {
+  if (process.env.SESSION_SECRET) {
+    return crypto.createHash('sha256').update(process.env.SESSION_SECRET).digest();
+  }
+  const envPasscode = (process.env.ADMIN_PASSCODE ?? '').trim();
+  if (envPasscode) {
+    return crypto
+      .createHmac('sha256', 'monolith-bio-session-key')
+      .update(envPasscode)
+      .digest();
+  }
+  return crypto.randomBytes(32);
+}
+
+const SESSION_SIGNING_KEY = resolveSessionSigningKey();
 
 function getConfiguredEnvPasscode(): string {
   return (process.env.ADMIN_PASSCODE ?? '').trim();
@@ -106,7 +121,11 @@ async function writeGuestbook(entries: GuestbookEntry[]): Promise<void> {
   await fs.rename(tempPath, GUESTBOOK_PATH);
 }
 
-async function startServer() {
+export async function createApp({
+  serveClient = true,
+}: {
+  serveClient?: boolean;
+} = {}): Promise<express.Express> {
   await fs.mkdir(UPLOADS_DIR, { recursive: true });
 
   const app = express();
@@ -474,27 +493,41 @@ async function startServer() {
     }
   });
 
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.join(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+  if (serveClient) {
+    if (process.env.NODE_ENV !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.join(__dirname, 'dist');
+      app.use(express.static(distDir));
+      app.get('/{*splat}', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
   }
 
+  return app;
+}
+
+async function startServer() {
+  const app = await createApp({ serveClient: true });
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Monolith Bio listening on http://0.0.0.0:${PORT}`);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+const isDirectRun =
+  !IS_VERCEL &&
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === __filename;
+
+if (isDirectRun) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
